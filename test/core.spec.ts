@@ -131,17 +131,19 @@ test('isSecret separates credentials from ordinary config', () => {
   }
 })
 
+// The secrets as the file writes them, leaving out their encoded forms.
+const asWritten = (file: string) => secretsOf(parseEnv(file)).filter(s => file.includes(s.value))
+
 test('secretsOf lists a URL password as its own secret', () => {
-  const secrets = secretsOf(parseEnv('PORT=3000\nDATABASE_URL=postgres://app:' + DB_PASSWORD + '@db:5432/app\n'))
-  assert.deepEqual(secrets, [
+  const file = 'PORT=3000\nDATABASE_URL=postgres://app:' + DB_PASSWORD + '@db:5432/app\n'
+  assert.deepEqual(asWritten(file), [
     { name: 'DATABASE_URL', value: 'postgres://app:' + DB_PASSWORD + '@db:5432/app' },
     { name: 'DATABASE_URL.password', value: DB_PASSWORD },
   ])
 })
 
 test('secretsOf names a value once when two names share it', () => {
-  const secrets = secretsOf(parseEnv('A_TOKEN=' + GITHUB + '\nB_TOKEN=' + GITHUB + '\n'))
-  assert.deepEqual(secrets, [{ name: 'A_TOKEN', value: GITHUB }])
+  assert.deepEqual(asWritten('A_TOKEN=' + GITHUB + '\nB_TOKEN=' + GITHUB + '\n'), [{ name: 'A_TOKEN', value: GITHUB }])
 })
 
 test('maskText replaces every occurrence with the name', () => {

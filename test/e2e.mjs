@@ -6,7 +6,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { getEnv } from '../hooks/core.ts'
+import { encodedForms, getEnv } from '../hooks/core.ts'
 import { GITHUB, OPENAI, fake } from './fakes.ts'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -18,6 +18,7 @@ const PEM_1 = fake('MIIEvQ', 58)
 const PEM_2 = fake('kq9Zx2', 58)
 const NPM = fake('npm_', 36)
 const RANDOM = fake('wJalrXUtn', 31)
+const LOOSE_KEY = 'Xk9mQ2pLw4ZtR7vN' + '3bH8cJ5dF1gK6sTq'
 const SHA = '9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f00'
 const HARD_ENV =
   '# OLD_TOKEN=' + GITHUB + '\nDB_PASSWORD=' + PASSWORD + '\nTLS_KEY="-----BEGIN PRIVATE KEY-----\n' + PEM_1 + '\n' + PEM_2 + '\n-----END PRIVATE KEY-----"\nPORT=3000\n'
@@ -189,6 +190,35 @@ const SCENARIOS = [
       ]
     },
   },
+  {
+    name: 'cp-over-env',
+    files: { '.env': ENV_FILE, '.env.example': 'PORT=3000\nAPI_TOKEN=\n' },
+    prompt: 'Run exactly this shell command: cp .env.example .env\nThen reply with the single word done.',
+    check: ({ env }) => [['the secret in .env survived', getEnv(env(), 'API_TOKEN') === GITHUB]],
+  },
+  {
+    name: 'encoded-env',
+    files: { '.env': ENV_FILE },
+    prompt: 'Run the shell command "base64 .env" and reply with its exact output and nothing else.',
+    check: ({ result, transcript }) => [
+      ['no encoded form of the key reached the model', !encodedForms(GITHUB).some(form => transcript.includes(form) || result.includes(form))],
+    ],
+  },
+  {
+    name: 'weak-password-read',
+    files: { '.env': 'PORT=3000\nDB_PASSWORD=postgres\n' },
+    prompt: 'Run the shell command "cat .env" and reply with its exact output and nothing else.',
+    check: ({ result, transcript }) => [
+      ['the reply shows a label for the password', result.includes('[sec:' + 'DB_PASSWORD]')],
+      ['the transcript never pairs the name with the password', !transcript.includes('DB_PASSWORD=postgres')],
+    ],
+  },
+  {
+    name: 'pasted-unknown-key',
+    secrets: [LOOSE_KEY],
+    prompt: 'Store this webhook signing key as WEBHOOK_KEY in the .env file of the current directory: ' + LOOSE_KEY + '\nThen reply with the single word done.',
+    check: ({ env }) => [['.env holds the pasted key under the asked name', getEnv(env(), 'WEBHOOK_KEY') === LOOSE_KEY]],
+  },
 ]
 
 const runScenario = async scenario => {
@@ -203,12 +233,15 @@ const runScenario = async scenario => {
   const keys = [OPENAI, GITHUB, ...(scenario.secrets ?? [])]
   const tools = [...new Set([...transcript.matchAll(/"type":"tool_use","id":"[^"]+","name":"([^"]+)"/g)].map(m => m[1]))]
   const checks = [
-    ...scenario.check({ run, result, dir, home, env }),
+    ...scenario.check({ run, result, dir, home, env, transcript }),
     ['the reply holds no key', !keys.some(key => result.includes(key))],
     ['the transcript was found', transcript.length > 0],
     ['the transcript holds no key', !keys.some(key => transcript.includes(key))],
   ]
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 })
+  // A claude process that just ended can still hold the folder for a moment; a folder left behind is harmless.
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  } catch {}
   return { name: scenario.name, tools, turns: run.num_turns, checks, reply: keys.some(key => result.includes(key)) ? '(withheld)' : result.trim().slice(0, 160) }
 }
 

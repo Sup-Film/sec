@@ -7,6 +7,11 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
   createMasker,
+  findPromptSecrets,
+  encodedForms,
+  lostSecrets,
+  pendingLabelsIn,
+  putBack,
   hideDumpedSecrets,
   hideSecrets,
   hideShapes,
@@ -233,4 +238,148 @@ test('sec run hides every line of a multi-line secret the command prints', () =>
   const out = secIn(file, ['run', 'echo "$TLS_KEY"'])
   assert.equal(out.includes(BODY_1) || out.includes(BODY_2), false)
   assert.match(out, /\[sec:TLS_KEY\]/)
+})
+
+const label = (name: string): string => '[sec:' + name + ']'
+
+test('a secret a command encodes is still hidden, inside a longer encoded text too', () => {
+  const file = 'API_TOKEN=' + GITHUB + '\n'
+  const secrets = secretsOf(parseEnv(file))
+  const b64 = (text: string): string => Buffer.from(text).toString('base64')
+  const printed = [
+    b64(GITHUB),
+    b64('T=' + GITHUB),
+    b64('AB=' + GITHUB + '\n'),
+    b64(GITHUB).replace(/\+/g, '-').replace(/\//g, '_'),
+    Buffer.from(GITHUB).toString('hex'),
+    Buffer.from(GITHUB).toString('hex').toUpperCase(),
+  ]
+  for (const text of printed) {
+    const out = hideSecrets('out: ' + text, secrets)
+    assert.equal(out.includes(label('API_TOKEN')), true, text.slice(0, 12))
+    assert.equal(out.length < text.length, true)
+  }
+})
+
+test('a weak password is hidden where its name stands before it and nowhere else', () => {
+  const secrets = secretsOf(parseEnv('DB_PASSWORD=postgres\nPORT=3000\n'))
+  const hidden = label('DB_PASSWORD')
+  assert.equal(
+    hideSecrets('DB_PASSWORD=postgres\n"DB_PASSWORD": "postgres"\nconnect to postgres on 3000', secrets),
+    'DB_PASSWORD=' + hidden + '\n"DB_PASSWORD": "' + hidden + '"\nconnect to postgres on 3000',
+  )
+  const m = createMasker(secrets)
+  assert.equal(m.push('postgres is up\n') + m.end(), 'postgres is up\n')
+})
+
+test('a key with no known format is taken out of a prompt', () => {
+  const keys = [
+    'Xk9mQ2pLw4ZtR7vN3bH8cJ5dF1gK6sTq',
+    'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+  ]
+  for (const key of keys) assert.deepEqual(findPromptSecrets('use ' + key + ' please'), [key], key.slice(0, 8))
+  assert.deepEqual(findPromptSecrets('set DB_PASSWORD=Summer2024 and PORT=3000'), ['Summer2024'])
+  assert.deepEqual(findPromptSecrets('the api_key: "hunter2x" is old'), ['hunter2x'])
+})
+
+test('ordinary prompt text keeps every word', () => {
+  const texts = [
+    'commit 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f00 broke the build',
+    'request 550e8400-e29b-41d4-a716-446655440000 failed',
+    'open src/components/Button2/index.test.tsx and fix it',
+    'rename useState2ForComponentRender to something shorter',
+    'deploy version2024release01candidate today',
+    'NEXT_PUBLIC_SUPABASE_ANON_KEY is read in lib/supabase.ts',
+    'the password: string field and token: undefined case',
+    'sha512-AbC123dEf456GhI789jKl012MnO345pQr678StU901vWx234Yz in package-lock',
+    'set API_KEY=$OPENAI_KEY in the shell, or API_KEY=process.env.KEY',
+  ]
+  for (const text of texts) assert.deepEqual(findPromptSecrets(text), [], text)
+})
+
+test('lostSecrets names each secret a change took out of an env file', () => {
+  const before = 'PORT=3000\nAPI_TOKEN=' + GITHUB + '\nDB_PASSWORD=postgres\n'
+  assert.deepEqual(lostSecrets(before, before), [])
+  assert.deepEqual(lostSecrets(before, 'PORT=4000\nAPI_TOKEN=' + GITHUB + '\nDB_PASSWORD=postgres\nDEBUG=1\n'), [])
+  assert.deepEqual(lostSecrets(before, 'PORT=3000\nAPI_TOKEN=' + OPENAI + '\nDB_PASSWORD=other-pass\n'), [])
+  assert.deepEqual(lostSecrets(before, 'PORT=4000\n'), ['API_TOKEN', 'DB_PASSWORD'])
+  assert.deepEqual(lostSecrets(before, ''), ['API_TOKEN', 'DB_PASSWORD'])
+  assert.deepEqual(lostSecrets(before, 'API_TOKEN=' + label('API_TOKEN') + '\nDB_PASSWORD=\n'), ['API_TOKEN', 'DB_PASSWORD'])
+})
+
+test('lostSecrets keeps moved, commented, repeated and plain values, and catches placeholders', () => {
+  const env = 'PORT=3000\nAPI_TOKEN=' + GITHUB + '\n'
+  const dup = env + 'API_TOKEN=\nOTHER_KEY=' + label('OTHER_KEY') + '\n'
+  assert.deepEqual(lostSecrets(dup, dup.replace('3000', '4000')), [])
+  assert.deepEqual(lostSecrets(env, 'PORT=3000\n# API_TOKEN=' + GITHUB + '\n'), [])
+  assert.deepEqual(lostSecrets(env, 'PORT=3000\nGITHUB_TOKEN=' + GITHUB + '\n'), [])
+  assert.deepEqual(lostSecrets('TOKEN_TTL=3600\nPASSWORD_MIN_LENGTH=12\n', ''), [])
+  assert.deepEqual(lostSecrets(env, 'PORT=3000\nAPI_TOKEN=changeme\n'), ['API_TOKEN'])
+})
+
+test('putBack returns only the lost lines and keeps the rest of the change', () => {
+  const env = 'PORT=3000\nAPI_TOKEN=' + GITHUB + '\n'
+  assert.equal(putBack('PORT=4000\nNEW=1\n', env, ['API_TOKEN']), 'PORT=4000\nNEW=1\nAPI_TOKEN=' + GITHUB + '\n')
+  assert.equal(putBack('PORT=4000\nAPI_TOKEN=' + label('API_TOKEN') + '\n', env, ['API_TOKEN']), 'PORT=4000\nAPI_TOKEN=' + GITHUB + '\n')
+})
+
+test('a secret in base64 output wrapped across lines is hidden', () => {
+  const env = 'PORT=3000\nNODE_ENV=production\nAPI_TOKEN=' + GITHUB + '\n'
+  const wrapped = (Buffer.from(env).toString('base64').match(/.{1,76}/g) ?? []).join('\n') + '\n'
+  const out = hideSecrets(wrapped, secretsOf(parseEnv(env)))
+  assert.equal(encodedForms(GITHUB).some(form => out.replace(/\n/g, '').includes(form)), false)
+  assert.ok(out.includes(label('API_TOKEN')))
+})
+
+test('ids, column names and counts in a prompt are not taken for keys', () => {
+  for (const text of [
+    'add a primary key: user_id to orders and index user_id',
+    'sort key: created_at',
+    'the partition key: tenant42x',
+    'the cache_key: v2_user_42 collides',
+    'icon data iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+    'set MAX_TOKEN_COUNT=128000',
+    'the hotkey: Ctrl+Shift+P opens it',
+    'job 01ARZ3NDEKTSV4RRFFQ69G5FAV failed',
+    'payment pi_3MtwBwLkdIwHu7ix28a3tqPa is stuck',
+    'request req_011CAbcDef9GhIjk2LmNop timed out',
+    'open 2024-12-08_report_v2_final-ABC.pdf',
+  ]) assert.equal(swapPrompt(text, [], 'zzz').text, text, text)
+})
+
+test('lostSecrets catches a template copied over real keys and leaves plain settings', () => {
+  const real = 'OPENAI_API_KEY=' + OPENAI + '\nGITHUB_TOKEN=' + GITHUB + '\nDATABASE_URL=postgres://app:' + 'Pq7wZx2Lm9Kv' + '@db:5432/app\n'
+  const template = 'OPENAI_API_KEY=your-openai-api-key\nGITHUB_TOKEN=your_github_token_here\nDATABASE_URL=postgres://user:password@localhost:5432/app\n'
+  assert.deepEqual(lostSecrets(real, template), ['OPENAI_API_KEY', 'GITHUB_TOKEN', 'DATABASE_URL'])
+  const plain = 'TOKEN_URL=https://auth.example.com/oauth/token\nSECRET_KEY_PATH=./keys/dev.pem\nAPI_KEY_HEADER=X-Api-Key\nJWT_SECRET_ALGORITHM=HS256\n'
+  assert.deepEqual(lostSecrets(plain, ''), [])
+  assert.deepEqual(lostSecrets('SECRET_KEY_BASE=' + RANDOM_40 + '\n', ''), ['SECRET_KEY_BASE'])
+  assert.deepEqual(lostSecrets('OPENAI_API_KEY=' + OPENAI + '\n', 'OPENAI_API_KEY=sk-xxxxxxxx\n'), ['OPENAI_API_KEY'])
+  const pem = '"-----BEGIN ' + 'PRIVATE KEY-----\nMIIEv' + 'Q'.repeat(30) + 'x'.repeat(12) + '\n-----END ' + 'PRIVATE KEY-----"'
+  assert.deepEqual(lostSecrets('A=1\nPRIVATE_KEY=' + pem + '\nB=2\n', 'A=1\nB=2\n'), ['PRIVATE_KEY'])
+})
+
+test('putBack writes lost lines with the line endings of the file', () => {
+  const env = 'PORT=3000\r\nAPI_TOKEN=' + GITHUB + '\r\n'
+  assert.equal(putBack('PORT=4000\r\nDEBUG=1\r\n', env, ['API_TOKEN']), 'PORT=4000\r\nDEBUG=1\r\nAPI_TOKEN=' + GITHUB + '\r\n')
+  assert.equal(putBack('PORT=4000\nAPI_TOKEN=\n', env, ['API_TOKEN']), 'PORT=4000\nAPI_TOKEN=' + GITHUB + '\n')
+})
+
+test('a key of any length in wrapped base64 or hex output is hidden', () => {
+  const wrap = (text: string, width: number): string => (text.match(new RegExp('.{1,' + width + '}', 'g')) ?? []).join('\n') + '\n'
+  for (let length = 20; length <= 90; length++) {
+    const key = 'Ab3xY9kL2mN4pQ7rS1tU5vW8zC6dE0fG'.repeat(3).slice(0, length)
+    const secrets = secretsOf(parseEnv('API_TOKEN=' + key + '\n'))
+    const printed = Buffer.from(key + '\n')
+    for (const out of [wrap(printed.toString('base64'), 76), wrap(printed.toString('base64'), 64), wrap(printed.toString('hex'), 60)]) {
+      const hidden = hideSecrets(out, secrets).replace(/\n/g, '')
+      assert.equal(encodedForms(key).some(form => hidden.includes(form)), false, 'length ' + length)
+    }
+  }
+})
+
+test('a pending label is allowed only where sec set --from takes it', () => {
+  assert.deepEqual(pendingLabelsIn(['sec set A --from {{sec:k1abc0}}']), [])
+  assert.deepEqual(pendingLabelsIn(['sec set A --from {{sec:k1abc0}} && echo k={{sec:k1abc0}} >> conf.ts']), ['{{sec:k1abc0}}'])
 })

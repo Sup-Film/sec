@@ -1,21 +1,25 @@
 import type { Hook, Register } from 'claude-code'
 import {
   envPathsIn,
-  findShapes,
+  findPromptSecrets,
   hideSecrets,
   isSecretFile,
   labelOf,
   labelsIn,
+  lostSecrets,
   mapStrings,
   overwrittenEnvFiles,
   parseEnv,
+  pendingLabelsIn,
   pendingLabel,
   pendingSecret,
+  putBack,
+  secNamesIn,
   secretsOf,
   stringsIn,
   swapPrompt,
-} from './core.ts'
-import type { Secret } from './core.ts'
+} from './core'
+import type { Secret } from './core'
 
 type Api = Parameters<Hook<'prompt.submit'>>[0]
 
@@ -26,6 +30,7 @@ const FILES_TTL_MS = 120000
 const VALUES_TTL_MS = 10000
 const WRITES_TEXT = new Set(['Write', 'Edit', 'NotebookEdit', 'Bash', 'PowerShell', 'REPL'])
 const RUNS_COMMANDS = new Set(['Bash', 'PowerShell', 'REPL'])
+const READS_ONLY = new Set(['Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'TodoWrite', 'Agent', 'Task'])
 
 const PROMPT_NOTE =
   'sec replaced each secret value in the user message before you saw it. ' +
@@ -39,6 +44,9 @@ const RESULT_NOTE =
   "If NAME is in an env file, use it by name, as in sec run 'COMMAND using $NAME'. " +
   'To keep a value that a command prints, pipe it: COMMAND | sec set NAME --stdin. Run sec help for the rest.'
 
+const PENDING_REFUSAL =
+  ' is a label for a value waiting to be stored. Store it with sec set NAME --from LABEL, then use NAME.'
+
 const LABEL_REFUSAL =
   ' is a label that stands for a hidden value. It is not the value, so writing or running it would break things. ' +
   "Use the value by name, as in sec run 'COMMAND using $NAME'. Change a value in an env file with " +
@@ -49,6 +57,11 @@ const WRITE_REFUSAL =
   ' holds secrets that you can only see as labels, so writing the whole file would destroy them. ' +
   'Change one name with sec set NAME=VALUE, remove one with sec unset NAME, ' +
   'use Edit on a line that holds no [sec:...] label, or add a line with >>.'
+
+const RESTORE_NOTE =
+  ' because this call removed or replaced secret values that only that file held. ' +
+  'Remove a name with sec unset NAME, change one with sec set NAME=VALUE, rename one with ' +
+  'sec copy OLD --to FILE --as NEW then sec unset OLD, and add a line with >>.'
 
 let files: { at: number; cwd: string; paths: string[] } | undefined
 let values: { at: number; secrets: Secret[] } | undefined
@@ -106,6 +119,18 @@ const loadSecrets = async ($: Api, hints: readonly string[]): Promise<Secret[]> 
   return values.secrets
 }
 
+// The env files that hold secrets now, with their text, so a call that takes
+// a secret out of one can be undone.
+const envTexts = async ($: Api, hints: readonly string[]): Promise<[string, string][]> => {
+  await loadSecrets($, hints)
+  const paths = [...new Set([...(files?.paths ?? []), ...named])]
+  const texts = await Promise.all(paths.map(path => $.fs.read(path).catch(() => '')))
+  return paths.flatMap((path, i): [string, string][] => {
+    const text = texts[i] ?? ''
+    return secretsOf(parseEnv(text)).length > 0 ? [[path, text]] : []
+  })
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const isWindows = (await $.env.get('OS')) === 'Windows_NT'
@@ -131,7 +156,7 @@ export const register: Register = on => {
     $.ui.toast('sec: hid a secret value in your message' + (labels.length > 0 ? ' as ' + labels.join(', ') : ''))
     return next({ ...e, text: swapped.text, context: [...(e.context ?? []), PROMPT_NOTE] })
   }).catch(($, e, next) => {
-    if (next.called || findShapes(e.text).length === 0) return next(e)
+    if (next.called || findPromptSecrets(e.text).length === 0) return next(e)
     return { drop: 'sec failed while a key was in the message, so the message was not sent.' }
   })
 
@@ -143,25 +168,49 @@ export const register: Register = on => {
       const label = written.find(l => shown.has(l) || stored.has(l))
       if (label) return { deny: 'sec: ' + label + LABEL_REFUSAL }
     }
+    const pending = WRITES_TEXT.has(e.tool) ? pendingLabelsIn(input) : []
+    if (pending[0]) return { deny: 'sec: ' + pending[0] + PENDING_REFUSAL }
     const replaced =
       e.tool === 'Write' ? [e.file_path] : RUNS_COMMANDS.has(e.tool) ? overwrittenEnvFiles(input.join('\n')) : []
     for (const path of replaced.filter(isSecretFile)) {
       const current = await $.fs.read(absolute(await $.session.cwd(), path)).catch(() => '')
       if (secretsOf(parseEnv(current)).length > 0) return { deny: 'sec: ' + path + WRITE_REFUSAL }
     }
+    const guarded = READS_ONLY.has(e.tool) ? [] : await envTexts($, input)
+    const changedBySec = secNamesIn(input.join('\n'))
     const ran = await next(e)
     if (ran.deny !== undefined) return ran
     if (ran.isReadOnly !== true) {
       files = undefined
       values = undefined
     }
+    const restored: string[] = []
+    for (const [path, text] of guarded) {
+      const now = await $.fs.read(path).catch(() => '')
+      const lost = lostSecrets(text, now).filter(name => !changedBySec.has(name))
+      if (lost.length === 0) continue
+      await $.fs.write(path, now ? putBack(now, text, lost) : text)
+      restored.push(path + ' (' + lost.join(', ') + ')')
+    }
     const secrets = await loadSecrets($, input)
+    const notes = restored.length > 0 ? ['sec put back ' + restored.join('; ') + RESTORE_NOTE] : []
+    const remember = (seen: unknown, sent: unknown): void => {
+      const before = labelsIn(stringsIn(seen))
+      for (const label of labelsIn(stringsIn(sent))) if (!before.includes(label)) shown.add(label)
+    }
+    if (ran.isError) {
+      // A hook cannot answer with an error result of its own, so an error that
+      // shows a secret reaches the model as a refusal holding the hidden text.
+      const said = ran.text ?? (typeof ran.result === 'string' ? ran.result : '')
+      const hidden = hideSecrets(said, secrets)
+      if (hidden === said && notes.length === 0) return ran
+      remember(said, hidden)
+      return { deny: [e.tool + ' ran and failed:', hidden, ...(hidden === said ? [] : [RESULT_NOTE]), ...notes].join('\n\n') }
+    }
     const result = mapStrings(ran.result, text => hideSecrets(text, secrets))
-    if (result === ran.result) return ran
-    const before = labelsIn(stringsIn(ran.result))
-    for (const label of labelsIn(stringsIn(result))) if (!before.includes(label)) shown.add(label)
-    const context = [...(ran.context ?? []), RESULT_NOTE]
-    return ran.isError ? { result, isError: true, context } : { result, context }
+    if (result === ran.result && notes.length === 0) return ran
+    remember(ran.result, result)
+    return { result, context: [...(ran.context ?? []), ...(result === ran.result ? [] : [RESULT_NOTE]), ...notes] }
   }).catch(($, e, next) =>
     next.called
       ? { deny: 'sec failed while checking this result for secret values, so the result was withheld. The call itself ran.' }

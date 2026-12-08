@@ -232,3 +232,144 @@ test('a pasted key that cannot be kept stops the prompt', async ($, on) => {
   expect(typeof entered.drop).toBe('string')
   expect(hasEntered).toBe(false)
 })
+
+const label = (name: string): string => '[sec:' + name + ']'
+
+test('an env file that a command replaced is put back, and the agent is told why', async ($, on) => {
+  const disk: Disk = { '/p20/.env': ENV_FILE, '/p20/.env.example': 'PORT=3000\nAPI_TOKEN=\n' }
+  stand(on, '/p20', disk)
+  on('tool.call', (_, e) => {
+    if (e.tool === 'Bash' && e.command === 'cp .env.example .env') disk['/p20/.env'] = disk['/p20/.env.example'] ?? ''
+    return { result: { stdout: '' } }
+  })
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'cp .env.example .env' })
+
+  expect(disk['/p20/.env']).toBe(ENV_FILE)
+  expect((ran.context ?? []).join(' ').includes('sec put back')).toBe(true)
+  expect((ran.context ?? []).join(' ').includes('API_TOKEN')).toBe(true)
+})
+
+test('an env file that a command deleted is put back', async ($, on) => {
+  const disk: Disk = { '/p21/.env': ENV_FILE }
+  stand(on, '/p21', disk)
+  on('tool.call', () => {
+    delete disk['/p21/.env']
+    return { result: { stdout: '' } }
+  })
+
+  await $.tool.call({ tool: 'PowerShell', command: 'Remove-Item .env' })
+
+  expect(disk['/p21/.env']).toBe(ENV_FILE)
+})
+
+test('a script that writes a label into an env file has the value put back and keeps its other changes', async ($, on) => {
+  const disk: Disk = { '/p22/.env': ENV_FILE }
+  stand(on, '/p22', disk)
+  on('tool.call', () => {
+    disk['/p22/.env'] = 'PORT=4000\nAPI_TOKEN=' + label('API_TOKEN') + '\n'
+    return { result: { stdout: 'saved' } }
+  })
+
+  await $.tool.call({ tool: 'Bash', command: 'node save-config.js' })
+
+  expect(disk['/p22/.env']).toBe(ENV_FILE.replace('PORT=3000', 'PORT=4000'))
+})
+
+test('sec unset and a changed value are left as they are', async ($, on) => {
+  const disk: Disk = { '/p23/.env': ENV_FILE }
+  stand(on, '/p23', disk)
+  on('tool.call', (_, e) => {
+    if (e.tool !== 'Bash') return { result: {} }
+    if (e.command === 'sec unset API_TOKEN') disk['/p23/.env'] = 'PORT=3000\n'
+    if (e.command === './rotate.sh') disk['/p23/.env'] = 'PORT=3000\nAPI_TOKEN=' + PASTED + '\n'
+    return { result: { stdout: 'ok' } }
+  })
+
+  await $.tool.call({ tool: 'Bash', command: './rotate.sh' })
+  expect(disk['/p23/.env']).toBe('PORT=3000\nAPI_TOKEN=' + PASTED + '\n')
+  await $.tool.call({ tool: 'Bash', command: 'sec unset API_TOKEN' })
+  expect(disk['/p23/.env']).toBe('PORT=3000\n')
+})
+
+test('a key with no known format enters the prompt as a label', async ($, on) => {
+  const disk: Disk = {}
+  stand(on, '/p24', disk)
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+  const key = 'Xk9mQ2pLw4ZtR7vN3bH8cJ5dF1gK6sTq'
+
+  const entered = await $.prompt.submit(typed('the webhook key is ' + key))
+
+  const id = /\{\{sec:(k[a-z0-9]+)\}\}/.exec(entered.text ?? '')?.[1]
+  expect(entered.text).toBe('the webhook key is {{sec:' + id + '}}')
+  expect(disk['/p24/sechome/pending/' + id]).toBe(key)
+})
+
+test('a weak password from an env file is hidden where its name comes first', async ($, on) => {
+  stand(on, '/p25', { '/p25/.env': 'DB_PASSWORD=postgres\n' })
+  on('tool.call', () => ({ result: { stdout: 'DB_PASSWORD=postgres\nconnected to postgres' } }))
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'cat .env; ./check-db' })
+
+  expect(ran.result).toEqual({ stdout: 'DB_PASSWORD=' + label('DB_PASSWORD') + '\nconnected to postgres' })
+})
+
+test('an env file that holds a label and an empty repeat is left alone by an unrelated call', async ($, on) => {
+  const text = ENV_FILE + 'OTHER_KEY=' + label('OTHER_KEY') + '\nAPI_TOKEN=\n'
+  const disk: Disk = { '/p25/.env': text }
+  stand(on, '/p25', disk)
+  on('tool.call', () => ({ result: { stdout: 'tests passed' } }))
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'npm test' })
+
+  expect(disk['/p25/.env']).toBe(text)
+  expect((ran.context ?? []).join(' ').includes('sec put back')).toBe(false)
+})
+
+test('sec unset run from inside a script is left as it is', async ($, on) => {
+  const disk: Disk = { '/p26/.env': ENV_FILE }
+  stand(on, '/p26', disk)
+  on('tool.call', () => {
+    disk['/p26/.env'] = 'PORT=3000\n'
+    return { result: { stdout: '' } }
+  })
+
+  await $.tool.call({ tool: 'Bash', command: 'node -e "require(\'child_process\').execSync(\'sec unset API_TOKEN\')"' })
+
+  expect(disk['/p26/.env']).toBe('PORT=3000\n')
+})
+
+test('a label for a value waiting to be stored cannot be written into a file', async ($, on) => {
+  const disk: Disk = { '/p27/.env': 'PORT=3000\n' }
+  stand(on, '/p27', disk)
+  on('tool.call', () => ({ result: { stdout: '' } }))
+
+  const ran = await $.tool.call({ tool: 'Bash', command: "echo 'NEW_KEY={{sec:k1abc0}}' >> .env" })
+
+  expect(typeof ran.deny).toBe('string')
+})
+
+test('an error result that shows a secret reaches the model hidden', async ($, on) => {
+  const disk: Disk = { '/p28/.env': ENV_FILE }
+  stand(on, '/p28', disk)
+  on('tool.call', () => ({ isError: true, result: 'auth failed for ' + TOKEN, text: 'auth failed for ' + TOKEN }))
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'node deploy.js' })
+
+  expect(JSON.stringify(ran).includes(TOKEN)).toBe(false)
+  expect(JSON.stringify(ran).includes(label('API_TOKEN'))).toBe(true)
+  expect(String(ran.deny).startsWith('Bash ran and failed:')).toBe(true)
+})
+
+test('a command that only mentions sec still has a removed secret put back', async ($, on) => {
+  const disk: Disk = { '/p29/.env': ENV_FILE }
+  stand(on, '/p29', disk)
+  on('tool.call', () => {
+    disk['/p29/.env'] = 'PORT=3000\nAPI_TOKEN=your-token-here\n'
+    return { result: { stdout: '' } }
+  })
+
+  await $.tool.call({ tool: 'Bash', command: 'git commit -m "docs: how sec set works" && cp .env.example .env' })
+
+  expect(disk['/p29/.env']).toBe(ENV_FILE)
+})

@@ -116,21 +116,61 @@ const run = (program, args, input) => {
   return r.stdout
 }
 
+// Windows keeps a history of the clipboard (Win+V) and may sync it to the cloud.
+// A value sec writes is marked to stay out of both. A key sec reads is deleted
+// from the history along with the clipboard.
+const WINRT = [
+  "$ErrorActionPreference = 'Stop'",
+  'Add-Type -AssemblyName System.Runtime.WindowsRuntime',
+  '$C = [Windows.ApplicationModel.DataTransfer.Clipboard, Windows.ApplicationModel.DataTransfer, ContentType = WindowsRuntime]',
+  "$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1",
+  'function Wait-Op($op, [Type]$type) { $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op)); $task.Wait(); $task.Result }',
+]
+
+const FORGET_PS = [
+  ...WINRT,
+  '$value = [Console]::In.ReadToEnd()',
+  '$text = [Windows.ApplicationModel.DataTransfer.StandardDataFormats]::Text',
+  'if ($C::IsHistoryEnabled()) {',
+  '  $history = Wait-Op ($C::GetHistoryItemsAsync()) ([Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResult])',
+  '  foreach ($item in $history.Items) {',
+  '    if (-not $item.Content.Contains($text)) { continue }',
+  '    if ((Wait-Op ($item.Content.GetTextAsync()) ([string])).Trim() -ceq $value) { [void]$C::DeleteItemFromHistory($item) }',
+  '  }',
+  '}',
+].join('\n')
+
+const PRIVATE_WRITE_PS = [
+  "$ErrorActionPreference = 'Stop'",
+  'Add-Type -AssemblyName System.Windows.Forms',
+  '$data = New-Object System.Windows.Forms.DataObject',
+  '$data.SetText([Console]::In.ReadToEnd())',
+  "foreach ($format in 'CanIncludeInClipboardHistory', 'CanUploadToCloudClipboard') { $data.SetData($format, (New-Object System.IO.MemoryStream(, [byte[]](0, 0, 0, 0)))) }",
+  '[System.Windows.Forms.Clipboard]::SetDataObject($data, $true)',
+].join('\n')
+
 const CLIPBOARD = {
   win32: {
     read: () => run('powershell', ['-NoProfile', '-Command', 'Get-Clipboard -Raw']),
-    write: text => run('powershell', ['-NoProfile', '-Command', 'Set-Clipboard -Value ([Console]::In.ReadToEnd())'], text),
-    clear: () => run('cmd', ['/c', 'echo off | clip']),
+    write: text => run('powershell', ['-NoProfile', '-STA', '-Command', PRIVATE_WRITE_PS], text),
+    forget: value => {
+      run('cmd', ['/c', 'echo off | clip'])
+      try {
+        run('powershell', ['-NoProfile', '-STA', '-Command', FORGET_PS], value)
+      } catch {
+        console.error('sec: the clipboard is cleared, but the key may still be in the clipboard history (Win+V)')
+      }
+    },
   },
   darwin: {
     read: () => run('pbpaste', []),
     write: text => run('pbcopy', [], text),
-    clear: () => run('pbcopy', [], ''),
+    forget: () => run('pbcopy', [], ''),
   },
   linux: {
     read: () => run('wl-paste', ['-n']),
     write: text => run('wl-copy', [], text),
-    clear: () => run('wl-copy', ['--clear']),
+    forget: () => run('wl-copy', ['--clear']),
   },
 }
 
@@ -154,7 +194,7 @@ const sourceValue = (opts, literal) => {
   if (opts.clip) {
     const key = clipboardKey(clipboard().read())
     if ('problem' in key) throw new Fail(key.problem + '. Copy the key and run this again.')
-    return { value: key.value, done: () => clipboard().clear() }
+    return { value: key.value, done: () => clipboard().forget(key.value) }
   }
   const id = parsePendingLabel(opts.from)
   if (!id) throw usage('a label looks like {{sec:k1abc0}}')

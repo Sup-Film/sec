@@ -20,6 +20,8 @@ Your `.env` files stay as they are. Apps that load them keep working.
 | A tool result holds a `NAME=value` line with a random-looking value | The value becomes `[sec:NAME]`, for example in the output of `printenv`. A hash or an id under a plain name is left alone. |
 | The agent replaces a whole env file that holds secrets | The call is refused, because the agent only knows the labels. This covers the Write tool and a shell command that uses `>`, `tee`, `Set-Content` or `Out-File`. Adding a line with `>>` still works. |
 | The agent writes or runs a label as if it were the value | The call is refused. This covers a label that sec showed in this session and the label of a name an env file holds. |
+| A call removes a secret from an env file or replaces it with a template value, for example with `cp .env.example .env`, `mv`, a script, an edit or by deleting the file | The mod puts back the lines whose secret was lost, keeps the other changes, and tells the agent to use `sec unset`, `sec set` or `sec copy`. |
+| A tool result holds a secret encoded as base64 (one line or wrapped), hex or URL encoding | The encoded text becomes `[sec:NAME]`. |
 | The mod fails while a key is in your prompt | The prompt is not sent. |
 | The mod fails while it checks a tool result | The result is withheld. |
 
@@ -71,24 +73,24 @@ The mod adds `bin/` to `PATH` when a session starts, so the agent can run `sec`.
 
 A value in an env file is a secret when one of these holds:
 
-- It has a known key format: an OpenAI, Anthropic, OpenRouter, GitHub, GitLab, AWS, Google, Slack, Stripe, Hugging Face, npm, xAI or Groq key, or a PEM private key.
+- It has a known key format: an OpenAI, Anthropic, OpenRouter, GitHub, GitLab, AWS, Google, Slack, Stripe, Hugging Face, npm, xAI or Groq key, a JWT, or a PEM private key.
 - Its name has a part such as KEY, SECRET, TOKEN, PASSWORD or PASSPHRASE.
 - It is a URL that carries credentials or a long random token.
 - It is 24 or more random-looking characters.
 
-A value is left alone when it is shorter than 8 characters, all digits, a file path, or a short lowercase word such as `postgres` or `changeme`. Tool results and `sec run` still show such a value. `sec show` hides it when its name sounds secret.
+A value is left alone when it is shorter than 8 characters, all digits, a file path, or a short lowercase word such as `postgres` or `changeme`. When its name sounds secret, `sec show` hides it, and a tool result hides it where the name comes right before it, as in `DB_PASSWORD=postgres`. `sec run` output still shows it, and so does output that prints it under another name or inside a URL.
 
 ## Limits
 
 - sec reduces accidents. An agent that sets out to read a secret can still do so, for example with a script that encodes the value.
-- A value that is encoded or split before it is printed is not recognized.
-- A pasted key is recognized by its format. A key with no known format passes through unless an env file already holds it.
+- A value that is split into pieces, or encoded other than as base64, hex or URL encoding, is not recognized.
+- A pasted key is recognized by its format, by looking randomly generated, or by following a secret-sounding name, as in `PASSWORD=...`. A short key with none of these passes through unless an env file already holds it. A key written only in hex digits also passes through. Ids with a type prefix such as `pi_` or `req_`, ULIDs and column names stay as typed.
 - A secret written in source code or in a config file is hidden only when it has a known key format or an env file holds the same value.
-- Other ways to replace an env file, such as `cp`, `mv` or a script, are not checked.
-- `sec set NAME --clip` clears the clipboard. It does not clear the Windows clipboard history (Win+V).
+- A name that a command changes through `sec set`, `sec unset` or `sec gen` is not put back. A command that keeps running in the background and changes an env file after its call returns is not checked.
+- On Windows, `sec set NAME --clip` also deletes the key from the clipboard history (Win+V), and `sec copy --to-clipboard` keeps the value out of that history and out of cloud sync. Other clipboard managers are not covered, and a key that cloud clipboard sync already sent to other devices stays there.
 - A key inside a slash command line stops the prompt. Send it as a plain message.
 - Pending values in `~/.sec/pending/` are plain files. `sec set --from` deletes the one it uses, and any `sec set` deletes those older than one day.
-- A secret in an image or on a web page is not covered.
+- A secret in an image is not covered.
 - An env file deeper than two levels is covered only after a tool call names it.
 
 ## Tests
@@ -98,4 +100,4 @@ A value is left alone when it is shorter than 8 characters, all digits, a file p
 | `npm test` | The parser, the masking and every command with `node --test`, then the mod's hooks with `claude plugin test`. All keys are fake. |
 | `node test/mutate.mjs` | Breaks the code one way at a time and reports whether the tests notice. |
 | `node test/e2e.mjs` | Runs real Claude Code sessions with the mod loaded. Uses model credit. |
-| `node test/clipboard-live.mjs` | Drives the real Windows clipboard and puts its text back. |
+| `node test/clipboard-live.mjs` | Drives the real Windows clipboard and its history, and puts the clipboard text back. |
