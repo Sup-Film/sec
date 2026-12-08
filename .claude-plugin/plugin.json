@@ -1,0 +1,6 @@
+{
+  "name": "sec",
+  "version": "0.1.0",
+  "description": "Keeps secret values out of the model: swaps pasted keys for labels, hides env values in tool results, and adds the sec command",
+  "license": "MIT"
+}

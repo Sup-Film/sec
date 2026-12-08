@@ -1,0 +1,12 @@
+{
+  "name": "sec",
+  "owner": {
+    "name": "Sup-Film"
+  },
+  "plugins": [
+    {
+      "name": "sec",
+      "source": "./"
+    }
+  ]
+}
